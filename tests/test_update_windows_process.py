@@ -19,8 +19,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="real Windows pr
 
 
 def _child(code="import sys; sys.stdin.buffer.readline()", *arguments):
+    # Windows venv executables can be redirectors with a different child PID.
     return subprocess.Popen(
-        [sys.executable, "-B", "-c", code, *map(str, arguments)],
+        [str(updates._base_python()), "-B", "-c", code, *map(str, arguments)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -30,6 +31,24 @@ def _finish(process):
     # Every child exits by its own stdin contract, never by terminate()/kill().
     process.communicate(input=b"\n", timeout=5)
     assert process.returncode == 0
+
+
+def test_child_uses_base_python_instead_of_a_venv_redirector(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv/Scripts/python.exe"))
+    identity = tmp_path / "child-pid"
+    child = _child(
+        "import os, pathlib, sys; path=pathlib.Path(sys.argv[1]); "
+        "temporary=path.with_suffix('.tmp'); temporary.write_text(str(os.getpid())); "
+        "temporary.replace(path); sys.stdin.buffer.readline()", identity,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not identity.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert identity.is_file()
+        assert int(identity.read_text()) == child.pid
+    finally:
+        _finish(child)
 
 
 def test_windows_handle_pins_creation_and_observes_natural_exit():
@@ -97,11 +116,25 @@ def test_windows_handoff_waits_for_exit_then_activates_acknowledged_child(tmp_pa
         child = _child(
             "import json, os, pathlib, sys; "
             "job=pathlib.Path(sys.argv[1]); data=json.loads(job.read_text()); "
-            "job.with_suffix('.ack').write_text(json.dumps({"
-            "'nonce': data['nonce'], 'commit': data['commit'], 'pid': os.getpid()})); "
+            "identity=job.with_suffix('.child-pid'); temporary=identity.with_suffix('.tmp'); "
+            "temporary.write_text(str(os.getpid())); temporary.replace(identity); "
+            "sys.stdin.buffer.readline(); "
+            "ack=job.with_suffix('.ack'); temporary=ack.with_name(ack.name+'.tmp'); "
+            "temporary.write_text(json.dumps({"
+            "'nonce': data['nonce'], 'commit': data['commit'], 'pid': os.getpid()}), encoding='utf-8'); "
+            "temporary.replace(ack); "
             "sys.stdin.buffer.readline()", job,
         )
         children.append(child)
+        identity = job.with_suffix(".child-pid")
+        deadline = time.monotonic() + 5
+        while not identity.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert identity.is_file()
+        assert int(identity.read_text()) == child.pid
+        assert not job.with_suffix(".ack").exists()
+        child.stdin.write(b"ack\n")
+        child.stdin.flush()
         launched.set()
         return child
 
