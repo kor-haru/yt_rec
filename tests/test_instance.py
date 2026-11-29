@@ -71,7 +71,7 @@ def main_runtime(qapp, monkeypatch, tmp_path):
         app=SimpleNamespace(exec=Mock(return_value=0)),
         notifications=SimpleNamespace(stop=Mock()), source=SimpleNamespace(stop=Mock()),
     )
-    desktop = SimpleNamespace(stopped=False, show_window=Mock(), show_initial=Mock())
+    desktop = SimpleNamespace(stopped=False, show_window=Mock(), show_initial=Mock(), start_updates=Mock())
     monkeypatch.setattr(application, "InstanceLock", lambda parent: primary)
     monkeypatch.setattr(application, "build_application", Mock(return_value=context))
     monkeypatch.setattr(application, "DesktopSession", Mock(return_value=desktop))

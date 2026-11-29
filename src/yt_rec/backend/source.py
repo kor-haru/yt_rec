@@ -81,6 +81,8 @@ class BackendSource(EventSource):
         self._poll_pending = False
         self._poll_flag = threading.Lock()
         self._stopping = False
+        self._idle_claimed = False
+        self._enqueue_lock = threading.Lock()
         self.log_store = log_store
         self._archive_store = archive_store
         self._history_store = notification_history_store
@@ -98,7 +100,7 @@ class BackendSource(EventSource):
             ) else None,
             selection=controller._selection, recorder=controller._recorder,
             seen=controller._seen, on_update=self._notification_update,
-            can_start=lambda: not self._stopping,
+            can_start=lambda: not self._stopping and not self._idle_claimed,
             schedules=schedule_store,
             record_premieres=lambda: controller._options.record_premieres,
             on_schedule=self._schedules_changed,
@@ -163,8 +165,7 @@ class BackendSource(EventSource):
                 or notice.synthetic is not False):
             return False
         # Keep accepted arrivals on normal shutdown even when other queued work is discarded.
-        self._queue.put(notice)
-        return True
+        return self._enqueue(notice)
 
     def _publish_history(self) -> None:
         self.publish(ev.NotificationHistoryChanged(self._history, self._history_error))
@@ -460,6 +461,35 @@ class BackendSource(EventSource):
             timer.start()
             self._poll_timer = timer
 
+    def try_begin_idle_shutdown(self) -> bool:
+        """Called on the GUI thread; the recorder owns the atomic start barrier."""
+        with self._enqueue_lock:
+            if self._stopping or self._idle_claimed or self._paste_confirmations:
+                return False
+            with self._queue.mutex:
+                if self._queue.unfinished_tasks:
+                    return False  # Counts queued AND already dequeued metadata/bookkeeping work.
+            recorder = getattr(self._controller, "_recorder", None)
+            claim = getattr(recorder, "try_begin_idle_shutdown", None)
+            if claim is None:
+                return False
+
+            def reserve():
+                if not claim():
+                    return False
+                self._idle_claimed = True
+                return True
+
+            if self._notifications is not None:
+                return self._notifications.try_claim_idle(reserve)
+            return reserve()
+
+    def cancel_idle_shutdown(self) -> None:
+        with self._enqueue_lock:
+            if not self._stopping:
+                self._controller._recorder.cancel_idle_shutdown()
+                self._idle_claimed = False
+
     def begin_shutdown(self) -> None:
         """GUI 스레드에서 새 작업을 차단하고 종료를 요청한다. 기다리지 않는다."""
         if self._stopping:
@@ -479,6 +509,7 @@ class BackendSource(EventSource):
             while True:
                 try:
                     queued = self._queue.get_nowait()
+                    self._queue.task_done()
                     if isinstance(queued, ReceivedNotification):
                         arrivals.append(queued)
                 except queue.Empty:
@@ -522,7 +553,7 @@ class BackendSource(EventSource):
         self.tick()
 
     def _run(self, work: Callable[[], None], *, coalesce_poll: bool = False) -> None:
-        if self._stopping:
+        if self._stopping or self._idle_claimed:
             return
         if not self._background:
             work()
@@ -540,14 +571,24 @@ class BackendSource(EventSource):
                     with self._poll_flag:
                         self._poll_pending = False
 
-            self._queue.put(wrapped)
+            if not self._enqueue(wrapped):
+                with self._poll_flag:
+                    self._poll_pending = False
             return
-        self._queue.put(work)
+        self._enqueue(work)
+
+    def _enqueue(self, work: object) -> bool:
+        with self._enqueue_lock:
+            if self._stopping or self._idle_claimed:
+                return False
+            self._queue.put(work)
+            return True
 
     def _worker_loop(self) -> None:
         while True:
             item = self._queue.get()
             if item is _SENTINEL:
+                self._queue.task_done()
                 return
             fn = (lambda: self._record_notification_history(item)) if isinstance(item, ReceivedNotification) else item
             assert callable(fn)
@@ -556,6 +597,8 @@ class BackendSource(EventSource):
             except Exception as exc:
                 # 한 명령의 실패가 이후 로그인·녹화 명령까지 끊지 않게 한다.
                 self._warning(f"백엔드 작업을 완료하지 못했습니다: {exc}")
+            finally:
+                self._queue.task_done()
 
 
 def create_backend_source(

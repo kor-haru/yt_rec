@@ -324,6 +324,7 @@ class DesktopSession(QObject):
         self.context = context
         self._shutdown: threading.Thread | None = None
         self._shutdown_error: Exception | None = None
+        self.updates = None
         self.stopped = False
         self._first_show = True
         self._last_errors = context.state.error_count
@@ -338,6 +339,8 @@ class DesktopSession(QObject):
         # A menu exit remains available on systems without a tray.
         menu = window.menuBar().addMenu("앱")
         menu.addAction("종료", window.request_exit)
+        self._update_action = menu.addAction("업데이트 확인", self.check_updates)
+        self._update_action.setEnabled(False)
         context.app.setQuitOnLastWindowClosed(False)
         icon = context.app.windowIcon()
         self.tray: QSystemTrayIcon | None = None
@@ -364,6 +367,17 @@ class DesktopSession(QObject):
         self._shutdown_timer.setInterval(100)
         self._shutdown_timer.timeout.connect(self._check_shutdown)
         window.installEventFilter(self)
+
+    def start_updates(self) -> None:
+        from .update_session import create_update_session
+        self.updates = create_update_session(self)
+        self._update_action.setEnabled(self.updates is not None)
+        if self.updates is not None:
+            self.updates.start()
+
+    def check_updates(self) -> None:
+        if self.updates is not None:
+            self.updates.check()
 
     def show_initial(self) -> None:
         if not (self.context.window.tray_available and getattr(self.options, "start_hidden", False)):
@@ -440,6 +454,9 @@ class DesktopSession(QObject):
     def shutdown(self) -> None:
         if self._shutdown is not None:
             return
+        if self.updates is not None:
+            self.updates.stop()
+        self._update_action.setEnabled(False)
         if self.context.notifications is not None:
             self.context.notifications.stop()
         source = self.context.source
@@ -596,6 +613,10 @@ def _run(argv: list[str] | None = None) -> int:
     if args.smoke_test is not None:
         from .smoke import run_smoke
         return run_smoke(args.smoke_test)
+    if args.stub is None:
+        from .updates import route_active
+        if route_active(list(argv) if argv is not None else sys.argv[1:]):
+            return 0
     set_app_id()
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setOrganizationName(ORGANIZATION)
@@ -613,6 +634,11 @@ def _run(argv: list[str] | None = None) -> int:
         desktop = DesktopSession(context)
         lock.activate_requested.connect(desktop.show_window)
         desktop.show_initial()
+        if args.stub is None:
+            from .updates import acknowledge_startup
+            QTimer.singleShot(0, acknowledge_startup)
+            desktop.startup_args = list(argv) if argv is not None else sys.argv[1:]
+            desktop.start_updates()
         return context.app.exec()
     finally:
         try:

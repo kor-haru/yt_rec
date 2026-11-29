@@ -28,7 +28,8 @@ def hidden_launcher() -> Path | None:
     uv 는 트램펄린을 고쳤지만 이미 등록된 자동 시작 값이 이 파일을 가리키므로 남겨
     두고(#105), 없으면 예전 방식으로 떨어진다.
     """
-    launcher = Path(__file__).resolve().parents[2] / "yt-rec.vbs"
+    from .updates import bootstrap_root
+    launcher = bootstrap_root(Path(__file__).resolve().parents[2]) / "yt-rec.vbs"
     return launcher if launcher.is_file() else None
 
 
