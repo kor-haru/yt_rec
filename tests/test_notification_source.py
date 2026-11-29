@@ -188,6 +188,51 @@ def diagnostic(events, status):
             and e.entry.source == "notification" and f": {status};" in e.entry.message]
 
 
+def test_update_idle_waits_for_inflight_metadata_and_queued_commands(wired, qapp):
+    source, api, engines, _, _, _ = wired
+    api.block = VIDEO
+    source.record_pasted(VIDEO)
+    assert api.entered.wait(2)
+    assert not engines  # Metadata is in flight but no engine has registered yet.
+    accepted = threading.Event()
+    source._run(accepted.set)
+    assert not source.try_begin_idle_shutdown()
+    assert not source._controller._recorder._closing
+    api.release.set()
+    until(qapp, accepted.is_set)
+    until(qapp, lambda: VIDEO in engines)
+    assert not source.try_begin_idle_shutdown()
+
+
+def test_update_idle_waits_for_schedule_dispatch_and_blocks_new_work(wired, qapp):
+    source, _, _, _, _, _ = wired
+    flush(source, qapp)
+    until(qapp, lambda: source._queue.unfinished_tasks == 0)
+    entered, release = threading.Event(), threading.Event()
+
+    def dispatch():
+        with source._notifications._dispatch_lock:
+            entered.set()
+            assert release.wait(3)
+
+    worker = threading.Thread(target=dispatch)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert not source.try_begin_idle_shutdown()
+    finally:
+        release.set()
+        worker.join(3)
+    assert source.try_begin_idle_shutdown()
+    called = threading.Event()
+    source._run(called.set)
+    assert not called.is_set() and source._queue.unfinished_tasks == 0
+    assert not source._controller._recorder.start(OTHER)
+    source.cancel_idle_shutdown()
+    source._run(called.set)
+    until(qapp, called.is_set)
+
+
 def previous_recording(source, root=None, *, present=True):
     root = root or source._controller._options.output_dir
     work = root / ".yt-rec" / VIDEO

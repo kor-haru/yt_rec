@@ -211,6 +211,8 @@ class EngineRecorder:
         self._closing = False
         self._engines: dict[str, RecordingEngine] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._workers: set[threading.Thread] = set()
+        self._recovering = False
         self._meta: dict[str, dict[str, str]] = {}
         self._last_progress: dict[str, tuple[int, timedelta]] = {}
 
@@ -279,6 +281,7 @@ class EngineRecorder:
         )
         with self._lock:
             self._threads[video_id] = thread
+            self._workers.add(thread)
         thread.start()
         return True
 
@@ -303,10 +306,22 @@ class EngineRecorder:
             self._closing = True
         self.stop_all()
 
+    def try_begin_idle_shutdown(self) -> bool:
+        """Claim idle and reject racing starts without stopping any recording."""
+        with self._lock:
+            if self._closing or self._engines or self._workers or self._recovering:
+                return False
+            self._closing = True
+            return True
+
+    def cancel_idle_shutdown(self) -> None:
+        with self._lock:
+            self._closing = False
+
     def join_all(self, timeout: float | None = 600) -> None:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._lock:
-            threads = list(self._threads.values())
+            threads = list(self._workers)
         for thread in threads:
             remaining = None
             if deadline is not None:
@@ -315,6 +330,17 @@ class EngineRecorder:
                 thread.join(timeout=remaining)
 
     def recover_pending(self) -> None:
+        with self._lock:
+            if self._closing:
+                return
+            self._recovering = True
+        try:
+            self._recover_pending()
+        finally:
+            with self._lock:
+                self._recovering = False
+
+    def _recover_pending(self) -> None:
         engine = self._engine_cls(self._options)
         results = engine.recover_pending()
         quality = quality_label(self._options.max_height)
@@ -355,6 +381,7 @@ class EngineRecorder:
                 # Release capacity before the hook, but let shutdown join the
                 # final seen/history writes too. A new same-ID thread may exist.
                 with self._lock:
+                    self._workers.discard(threading.current_thread())
                     if self._threads.get(video_id) is threading.current_thread():
                         self._threads.pop(video_id, None)
 

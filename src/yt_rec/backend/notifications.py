@@ -128,6 +128,20 @@ class NotificationRecorder:
         with self._lock:
             return tuple(self._pending)
 
+    def try_claim_idle(self, claim: Callable[[], bool]) -> bool:
+        """Do not race a schedule/metadata lookup or lose session-local pending work."""
+        if not self._dispatch_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._lock.acquire(blocking=False):
+                return False
+            try:
+                return not self._pending and claim()
+            finally:
+                self._lock.release()
+        finally:
+            self._dispatch_lock.release()
+
     @property
     def scheduled_video_ids(self) -> tuple[str, ...]:
         with self._lock:

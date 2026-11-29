@@ -117,3 +117,76 @@ def test_복구는_엔진_recover_pending을_부른다(tmp_path: Path) -> None:
     )
     recorder.recover_pending()
     assert any(isinstance(item, RecordingFinished) for item in events)
+
+
+def test_idle_claim_blocks_new_starts_without_stopping(tmp_path):
+    recorder = EngineRecorder(RecordingOptions(output_dir=tmp_path), lambda _: None)
+    assert recorder.try_begin_idle_shutdown()
+    assert not recorder.start("video")
+    recorder.cancel_idle_shutdown()
+    assert not recorder._closing
+
+
+def test_idle_waits_for_all_same_id_result_hooks(tmp_path):
+    from types import SimpleNamespace
+    first_hook, release_hook = threading.Event(), threading.Event()
+    calls = []
+
+    class Engine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def clear_stop(self):
+            pass
+
+        def record(self, video_id):
+            return SimpleNamespace(succeeded=True)
+
+    def result(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            first_hook.set()
+            assert release_hook.wait(3)
+
+    recorder = EngineRecorder(RecordingOptions(output_dir=tmp_path), lambda _: None,
+                              engine_cls=Engine, on_result=result)
+    try:
+        assert recorder.start("same")
+        assert first_hook.wait(2)
+        assert recorder.start("same")
+        deadline = time.monotonic() + 2
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) == 2
+        assert not recorder.try_begin_idle_shutdown()
+    finally:
+        release_hook.set()
+        recorder.join_all(3)
+    assert recorder.try_begin_idle_shutdown()
+
+
+def test_idle_waits_for_startup_recovery(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    class Engine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recover_pending(self):
+            entered.set()
+            assert release.wait(3)
+            return []
+
+    recorder = EngineRecorder(RecordingOptions(output_dir=tmp_path), lambda _: None, engine_cls=Engine)
+    worker = threading.Thread(target=recorder.recover_pending)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert not recorder.try_begin_idle_shutdown()
+    finally:
+        release.set()
+        worker.join(3)
+    assert recorder.try_begin_idle_shutdown()
+    entered.clear()
+    recorder.recover_pending()
+    assert not entered.is_set()
