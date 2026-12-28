@@ -57,7 +57,7 @@ class ArchiveTableModel(QAbstractTableModel):
             return (
                 item.finished_at.timestamp() if item.finished_at else 0,
                 item.title.casefold(), item.channel_name.casefold(),
-                item.duration.total_seconds(), item.total_bytes, completion_status_text(item.status),
+                item.duration.total_seconds(), item.total_bytes, completion_status_text(item.status, item.note),
             )[column]
         if role == Qt.ItemDataRole.DisplayRole:
             local = to_local(item.finished_at)
@@ -65,7 +65,7 @@ class ArchiveTableModel(QAbstractTableModel):
                 local.strftime("%Y-%m-%d %H:%M") if local else "—",
                 " ".join(item.title.splitlines()), " ".join(item.channel_name.splitlines()) or "—",
                 format_duration(item.duration) if item.duration.total_seconds() > 0 else "—",
-                format_bytes(item.total_bytes), completion_status_text(item.status),
+                format_bytes(item.total_bytes), completion_status_text(item.status, item.note),
             )[column]
         return None
 

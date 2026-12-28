@@ -79,6 +79,8 @@ class RecordingResult:
     started_at: float = 0.0
     finished_at: float = 0.0
     message: str = ""
+    #: 도구 차단 이력 복구 시 보존한 원본을 다음 시작의 찌꺼기 정리에서도 보호한다.
+    preserve_intermediates: bool = False
 
     @property
     def succeeded(self) -> bool:
@@ -109,6 +111,7 @@ class RecordingResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "message": self.message,
+            "preserve_intermediates": self.preserve_intermediates,
         }
 
 

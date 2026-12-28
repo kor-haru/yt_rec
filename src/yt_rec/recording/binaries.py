@@ -8,14 +8,19 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
+import subprocess
 import sys
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 __all__ = [
     "BinaryNotFoundError",
+    "MediaToolBlockedError",
     "Toolchain",
     "find_executable",
     "resolve_toolchain",
@@ -27,14 +32,26 @@ _TOOLS = {
     "ffmpeg": ("ffmpeg", "YT_REC_FFMPEG"),
     "ffprobe": ("ffprobe", "YT_REC_FFPROBE"),
 }
+_WINDOWS = os.name == "nt"
+_log = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+class MediaToolBlockedError(RuntimeError):
+    """Windows refused to launch a media tool, not a failure of the input media."""
+
+    winerror = 4551
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"[WinError 4551] Windows 앱 제어 정책에서 실행을 차단했습니다: {path}")
 
 
 class BinaryNotFoundError(RuntimeError):
     """필요한 외부 실행 파일을 찾지 못했다."""
 
-    def __init__(self, tool: str, executable: str) -> None:
+    def __init__(self, tool: str, executable: str, *, detail: str = "") -> None:
         super().__init__(
-            f"{executable}을(를) 찾을 수 없다. PATH에 설치하거나 "
+            (detail or f"{executable}을(를) 찾을 수 없다.") + " PATH에 설치하거나 "
             f"{_TOOLS[tool][1]} 환경 변수로 경로를 지정하라."
         )
         self.tool = tool
@@ -108,10 +125,98 @@ def find_executable(tool: str, *, search_dirs: list[Path] | None = None) -> Path
     return Path(found) if found else None
 
 
+def _media_candidates(tool: str, search_dirs: list[Path] | None = None) -> Iterator[Path]:
+    executable, env_var = _TOOLS[tool]
+    override = os.environ.get(env_var)
+    if override:
+        path = Path(override)
+        if path.is_absolute():
+            if path.is_file():
+                yield path
+            return
+        if path.name != override:
+            return
+        executable = override
+    # Never let the current working directory or a relative PATH entry supply a fallback.
+    filename = executable if executable.lower().endswith(".exe") else executable + ".exe"
+    dirs = [] if override else list(search_dirs or []) + _bundle_dirs()
+    cwd = Path.cwd()
+    dirs.extend(
+        Path(entry) for entry in os.get_exec_path()
+        if os.path.isabs(entry) and Path(os.path.abspath(entry)) != cwd
+    )
+    for directory in dict.fromkeys(dirs):
+        if directory.is_absolute():
+            path = directory / filename
+            if path.is_file():
+                yield path
+
+
+def _working_media_tools(search_dirs: list[Path] | None) -> dict[str, Path]:
+    # yt-dlp takes one --ffmpeg-location for both tools. Prefer a working pair,
+    # but retain split installations if no directory provides both.
+    candidates: dict[Path, dict[str, Path]] = {}
+    for tool in ("ffmpeg", "ffprobe"):
+        for path in _media_candidates(tool, search_dirs):
+            candidates.setdefault(path.parent, {})[tool] = path
+    working: dict[str, Path] = {}
+    errors: dict[str, str] = {}
+    for group in candidates.values():
+        pair: dict[str, Path] = {}
+        for tool, path in group.items():
+            if tool in working and len(group) == 1:
+                continue
+            try:
+                subprocess.run(
+                    [str(path), "-version"], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=5, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                _log.warning("Media tool preflight failed: %s: %s", path, exc)
+                if getattr(exc, "winerror", None) == 4551:
+                    errors[tool] = str(MediaToolBlockedError(path))
+                else:
+                    errors.setdefault(tool, f"{path} 실행 검사 실패: {exc}")
+                continue
+            pair[tool] = path
+            working.setdefault(tool, path)
+        if len(pair) == 2:
+            return pair
+    for tool in ("ffmpeg", "ffprobe"):
+        if tool not in working:
+            raise BinaryNotFoundError(tool, tool, detail=errors.get(tool, ""))
+    return working
+
+
+def launch_media(argv: list[str], launch: Callable[[list[str]], _T]) -> _T:
+    """Retry only a denied process launch, never a started command or media error."""
+    try:
+        return launch(argv)
+    except OSError as exc:
+        if not _WINDOWS or getattr(exc, "winerror", None) != 4551:
+            raise
+        blocked = Path(argv[0])
+        tool = blocked.stem.lower()
+        if tool in ("ffmpeg", "ffprobe") and not os.environ.get(_TOOLS[tool][1]):
+            for path in _media_candidates(tool):
+                if path == blocked:
+                    continue
+                _log.warning("WinError 4551: %s blocked; retrying with %s", blocked, path)
+                try:
+                    return launch([str(path), *argv[1:]])
+                except OSError as retry:
+                    if getattr(retry, "winerror", None) != 4551:
+                        raise
+        raise MediaToolBlockedError(blocked) from exc
+
+
 def resolve_toolchain(*, search_dirs: list[Path] | None = None) -> Toolchain:
     """세 실행 파일을 모두 해결한다. 하나라도 없으면 :class:`BinaryNotFoundError`."""
-    resolved: dict[str, Path] = {}
+    resolved: dict[str, Path] = _working_media_tools(search_dirs) if _WINDOWS else {}
     for tool, (executable, _) in _TOOLS.items():
+        if tool in resolved:
+            continue
         path = find_executable(tool, search_dirs=search_dirs)
         if path is None:
             raise BinaryNotFoundError(tool, executable)

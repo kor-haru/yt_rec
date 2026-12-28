@@ -13,7 +13,23 @@ from yt_rec.backend import archive as backend
 from yt_rec.state import commands as cmd, events as ev
 from yt_rec.state.models import CompletedRecording, CompletionStatus, Recording
 from yt_rec.state.store import MAX_COMPLETED, AppState, EventSource
-from yt_rec.ui.archive import ArchiveDialog
+from yt_rec.ui.archive import ArchiveDialog, ArchiveTableModel
+from yt_rec.ui.dashboard import CompletedRow
+
+
+@pytest.mark.parametrize("status,note,label", [
+    (CompletionStatus.FAILED, "병합 검증 실패: ffprobe 실패: [WinError 4551]", "도구 차단"),
+    (CompletionStatus.FAILED, "후처리 보류 (Windows 앱 제어): [WinError 4551]", "도구 차단"),
+    (CompletionStatus.FAILED, "다운로드 실패", "실패"),
+    (CompletionStatus.PARTIAL, "복구 전 오류: [WinError 4551]", "부분 복구"),
+])
+def test_tool_block_badge_in_archive_and_dashboard(qapp, status, note, label):
+    item = CompletedRecording("video", "title", status=status, note=note)
+    model = ArchiveTableModel()
+    model.set_items((item,))
+    row = CompletedRow()
+    row.update_from(item)
+    assert model.data(model.index(0, 5)) == row.badge.text() == label
 
 
 def save_record(root: Path, video_id: str, **changes: object) -> Path:
