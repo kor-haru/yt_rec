@@ -248,7 +248,7 @@ class CompletedRow(_Row):
             parts.append(item.note)
         self.meta_label.setText("  ·  ".join(p for p in parts if p))
         self.badge.set_state(
-            completion_status_text(item.status),
+            completion_status_text(item.status, item.note),
             _COMPLETION_BADGE_KIND.get(item.status, "neutral"),
         )
 

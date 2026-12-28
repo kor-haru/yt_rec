@@ -38,7 +38,7 @@ from uuid import uuid4
 
 from yt_rec.logs import RotatingLog, redact
 
-from .binaries import BinaryNotFoundError, Toolchain, resolve_toolchain
+from .binaries import BinaryNotFoundError, MediaToolBlockedError, Toolchain, resolve_toolchain
 from .errors import (
     DenialCategory,
     MetadataUnavailableError,
@@ -84,6 +84,14 @@ __all__ = ["LOCK_FILENAME", "RecordingEngine", "STATE_FILENAME"]
 STATE_FILENAME = "state.json"
 LOG_FILENAME = "yt-dlp.log"
 HISTORICAL_PATHS_FILENAME = "historical-output-paths.json"
+_BLOCKED_PREFIX = "후처리 보류 (Windows 앱 제어):"
+
+
+def _blocked_postprocess(message: str) -> bool:
+    # 구버전은 병합/검증 오류를 별도 코드 없이 한국어 메시지로 저장했다.
+    return message.startswith((_BLOCKED_PREFIX, "병합 실패:", "병합 검증 실패:")) and bool(
+        re.search(r"\bWinError 4551\b", message)
+    )
 
 #: 이 work 디렉터리를 지금 쓰고 있는 프로세스 표시. :func:`_lock_owner` 참고.
 LOCK_FILENAME = "owner.lock"
@@ -351,6 +359,8 @@ class RecordingEngine:
                     if _lock_owner(previous) is not None:
                         raise RecordingOwnedError("이 폴더에서 이전 녹화가 아직 진행 중입니다")
                     if previous.exists():
+                        # 도구가 여전히 차단돼 있다면 복구 가능한 원래 경로를 유지한다.
+                        _ = self.toolchain
                         # Preserve the old result and all recoverable bytes, not just its final file.
                         previous.rename(previous.with_name(f"{video_id}-previous-{uuid4().hex}"))
                 return self._record(video_id, started_at)
@@ -470,6 +480,7 @@ class RecordingEngine:
 
         프로세스가 죽거나 강제 종료된 뒤 다시 켰을 때 부르면 된다.
 
+        Windows 앱 제어로 후처리가 막혔던 실패 건만 원래 작업 경로에서 재시도한다.
         이미 검증까지 끝난 녹화는 결과 파일을 다시 만들지 않는다. 종료 상태를
         저장한 뒤 정리 직전에 죽었으면 남은 중간 파일만 치운다. 이 정리는
         ffmpeg/yt-dlp 없이 한다.
@@ -515,7 +526,13 @@ class RecordingEngine:
                         )
                     )
                     continue
-                if state and _is_terminal(state.get("status")):
+                retry_blocked = bool(
+                    state and state.get("status") == RecordingStatus.FAILED.value
+                    and work_dir.name == video_id == state.get("video_id")
+                    and not state.get("output_path")
+                    and _blocked_postprocess(str(state.get("message") or ""))
+                )
+                if state and _is_terminal(state.get("status")) and not retry_blocked:
                     try:
                         with RotatingLog(
                             work_dir / LOG_FILENAME,
@@ -530,12 +547,15 @@ class RecordingEngine:
                     if _needs_finalize(work_dir, video_id):
                         postpone = True
                     continue
-                metadata = LiveMetadata.load(work_dir) or LiveMetadata.placeholder_for(
-                    video_id
-                )
-                if not find_intermediates(work_dir, video_id) and not _completed_output(
-                    work_dir, video_id
-                ):
+                metadata = LiveMetadata.load(work_dir)
+                if metadata is None and retry_blocked and state:
+                    saved = state.get("metadata")
+                    if isinstance(saved, dict) and saved.get("video_id") == video_id:
+                        metadata = LiveMetadata.from_dict(saved)
+                metadata = metadata or LiveMetadata.placeholder_for(video_id)
+                if not find_intermediates(
+                    work_dir, video_id, preserve_parts=retry_blocked
+                ) and not _completed_output(work_dir, video_id):
                     continue
                 results.append(
                     self._finalize(
@@ -543,7 +563,8 @@ class RecordingEngine:
                         metadata=metadata,
                         work_dir=work_dir,
                         started_at=float((state or {}).get("started_at") or time.time()),
-                        stalled=True,
+                        stalled=bool((state or {}).get("stalled")) if retry_blocked else True,
+                        preserve_intermediates=retry_blocked,
                         skipped_fragments=tuple((state or {}).get("skipped_fragments") or ()),
                         downloaded_bytes=(state or {}).get("downloaded_bytes"),
                         download_message="이전 실행에서 마무리되지 않은 녹화를 복구했다",
@@ -854,6 +875,7 @@ class RecordingEngine:
         download_message: str,
         denial: DenialCategory | None,
         format_ids: Iterable[str] = (),
+        preserve_intermediates: bool = False,
     ) -> RecordingResult:
         skipped = tuple(sorted(set(int(i) for i in skipped_fragments)))
         fail = partial(
@@ -882,7 +904,10 @@ class RecordingEngine:
                 download_message=download_message,
                 denial=denial,
                 format_ids=tuple(format_ids),
+                preserve_intermediates=preserve_intermediates,
             )
+        except MediaToolBlockedError as exc:
+            return fail(message=f"{_BLOCKED_PREFIX} {exc}", denial=None)
         except BinaryNotFoundError as exc:
             # 도구가 없는 것은 환경 문제다. **종료 상태를 저장하지 않는다** — 저장하면
             # ffmpeg 를 다시 설치해도 recover_pending() 이 이 녹화를 영구히 건너뛴다.
@@ -921,6 +946,7 @@ class RecordingEngine:
         download_message: str,
         denial: DenialCategory | None,
         format_ids: tuple[str, ...] = (),
+        preserve_intermediates: bool = False,
     ) -> RecordingResult:
         # This must survive app restart and follow any rotated unfinished workdir.
         historical_paths = list(self._load_historical_paths(work_dir))
@@ -931,7 +957,9 @@ class RecordingEngine:
         # yt-dlp 가 스스로 병합에 성공하면 **이번에 받은** 중간 파일만 지운다. 지난
         # 시도의 f* 는 그대로 남는다. 남은 f* 를 "마무리가 안 됐다"로 보면 낡은
         # 트랙을 다시 묶고, 이미 있는 {id}.mp4 를 덮거나 지운다.
-        candidates = find_intermediates(work_dir, video_id)
+        candidates = find_intermediates(
+            work_dir, video_id, preserve_parts=preserve_intermediates
+        )
         selection = select_merge_sources(
             candidates,
             self.toolchain,
@@ -993,7 +1021,7 @@ class RecordingEngine:
                     maps=selection.maps,
                     timeout=self.options.merge_timeout_seconds,
                 )
-            except (BinaryNotFoundError, ToolTimeout):
+            except (BinaryNotFoundError, MediaToolBlockedError, ToolTimeout):
                 # 도구가 없는 것과 물린 것은 _finalize 가 따로 다룬다. 여기서 결과로
                 # 감싸면 종료 상태가 못 박히거나 정지 사실이 묻힌다.
                 raise
@@ -1149,6 +1177,7 @@ class RecordingEngine:
             # 원본이 사라져 다시 병합할 기회가 없어진다.
             # 순서는 _conclude 안에서 지킨다 — 종료 상태를 저장한 **뒤에** 지운다.
             cleanup=verification.complete,
+            preserve_intermediates=preserve_intermediates,
         )
 
     def _conclude(
@@ -1168,7 +1197,13 @@ class RecordingEngine:
         message: str,
         cleanup: bool = False,
         save_state: bool = True,
+        preserve_intermediates: bool = False,
     ) -> RecordingResult:
+        if status is RecordingStatus.FAILED and _blocked_postprocess(message):
+            # 도구 차단은 다운로드 재시도 사유가 아니다. 받은 파일만 다시 검증한다.
+            denial = None
+            if not message.startswith(_BLOCKED_PREFIX):
+                message = f"{_BLOCKED_PREFIX} {message}"
         message = redact(message)
         if verification is not None:
             verification = replace(
@@ -1190,6 +1225,7 @@ class RecordingEngine:
             started_at=started_at,
             finished_at=time.time(),
             message=message,
+            preserve_intermediates=preserve_intermediates,
         )
         # 순서가 중요하다. 종료 상태를 먼저 원자적으로 저장하고, 그 다음에 중간 파일을
         # 지운다. 거꾸로 하면 그 사이에 죽었을 때 중간 파일은 사라졌는데 state.json 은
@@ -1200,7 +1236,7 @@ class RecordingEngine:
         # 종료 상태를 못 박으면 도구를 다시 설치해도 복구가 이 녹화를 건너뛴다.
         if save_state:
             self._save_state(work_dir, result)
-        if cleanup and save_state and not self.options.keep_intermediates:
+        if cleanup and save_state and not self.options.keep_intermediates and not preserve_intermediates:
             # 정리 실패는 결과를 뒤집지 않는다. 결과 파일은 이미 제자리에 있고
             # 상태도 저장됐다. 남은 중간 파일은 다음 recover_pending() 이 다시 치운다.
             self._try_cleanup_intermediates(work_dir, video_id, protect=output_path)
@@ -1210,7 +1246,7 @@ class RecordingEngine:
 
     def _cleanup_completed_leftovers(self, work_dir: Path, state: dict) -> None:
         """끝난 녹화의 남은 중간 파일만 치운다. 결과 파일을 다시 만들지 않는다."""
-        if self.options.keep_intermediates:
+        if self.options.keep_intermediates or state.get("preserve_intermediates"):
             return
         if state.get("status") != RecordingStatus.COMPLETED.value:
             return

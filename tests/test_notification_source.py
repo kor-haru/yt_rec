@@ -22,6 +22,7 @@ from yt_rec.backend.selection import FileSeenStore, FileSelectionStore
 from yt_rec.backend.tokens import MemoryTokenStore
 from yt_rec.backend.youtube import ChannelRef, LiveBroadcast, VideoState
 from yt_rec.logs import LogStore
+from yt_rec.recording.engine import RecordingEngine
 from yt_rec.recording.events import (
     ProgressReported, RecordingFinished, RecordingResult, RecordingStatus,
     StallDetected, StatusChanged,
@@ -30,7 +31,7 @@ from yt_rec.recording.metadata import LiveMetadata
 from yt_rec.recording.options import RecordingOptions, save_settings
 from yt_rec.recording.progress import ProgressSnapshot
 from yt_rec.state import commands as cmd, events as ev
-from yt_rec.state.models import ConnectionState, RecordingState, WatchState
+from yt_rec.state.models import CompletionStatus, ConnectionState, RecordingState, WatchState
 
 VIDEO, OTHER, THIRD = "notify00001", "notify00002", "notify00003"
 
@@ -186,6 +187,40 @@ def notice(video_id=VIDEO):
 def diagnostic(events, status):
     return [e.entry for e in events if isinstance(e, ev.LogAppended)
             and e.entry.source == "notification" and f": {status};" in e.entry.message]
+
+
+@pytest.mark.parametrize("status", [RecordingStatus.COMPLETED, RecordingStatus.PARTIAL])
+def test_startup_recovery_refreshes_blocked_archive_once(production_backend, qapp, monkeypatch, tmp_path, status):
+    source, api, _, _, _, events = production_backend()
+    root = tmp_path / "recordings"
+    work = root / ".yt-rec" / VIDEO
+    failed = RecordingResult(
+        video_id=VIDEO, status=RecordingStatus.FAILED,
+        metadata=LiveMetadata.placeholder_for(VIDEO), work_dir=work,
+        finished_at=1.0, message="병합 검증 실패: ffprobe 실패: [WinError 4551]",
+    )
+    RecordingEngine._save_state(work, failed)
+    path = root / "recovered.mp4"
+
+    def recover_pending(self):
+        assert threading.current_thread() is not threading.main_thread()
+        path.write_bytes(b"recovered media")
+        recovered = replace(failed, status=status, output_path=path, finished_at=time.time(), message="")
+        RecordingEngine._save_state(work, recovered)
+        return [recovered]
+
+    monkeypatch.setattr(source._controller._recorder._engine_cls, "recover_pending", recover_pending)
+    source.start()
+    until(qapp, lambda: any(isinstance(e, ev.CompletedChanged) and e.completed
+                            and e.completed[0].output_path == str(path) for e in events))
+    flush(source, qapp)
+    snapshots = [e.completed for e in events if isinstance(e, ev.CompletedChanged)]
+    assert snapshots[0][0].status is CompletionStatus.FAILED
+    assert "WinError 4551" in snapshots[0][0].note
+    final, = snapshots[-1]
+    finished, = [e.completed for e in events if isinstance(e, ev.RecordingFinished)]
+    assert final.status is finished.status is CompletionStatus(status.value)
+    assert not api.get_calls
 
 
 def test_update_idle_waits_for_inflight_metadata_and_queued_commands(wired, qapp):

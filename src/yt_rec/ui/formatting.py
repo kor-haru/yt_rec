@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from ..state.models import (
@@ -203,7 +204,9 @@ _COMPLETION_TEXT = {
 }
 
 
-def completion_status_text(status: CompletionStatus) -> str:
+def completion_status_text(status: CompletionStatus, note: str = "") -> str:
+    if status is CompletionStatus.FAILED and re.search(r"\bWinError 4551\b", note):
+        return "도구 차단"
     return _COMPLETION_TEXT.get(status, "알 수 없음")
 
 

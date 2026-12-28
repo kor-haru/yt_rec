@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .binaries import Toolchain
+from .binaries import MediaToolBlockedError, Toolchain, launch_media
 from .errors import ToolFailure, ToolTimeout
 
 __all__ = [
@@ -118,14 +118,9 @@ def _run(argv: list[str], *, timeout: float | None = None) -> subprocess.Complet
     extra: dict = {}
     if os.name == "nt":
         extra["creationflags"] = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-    return subprocess.run(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        check=False,
-        **extra,
-    )
+    return launch_media(argv, lambda cmd: subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False, **extra
+    ))
 
 
 def _decode(raw: bytes | None) -> str:
@@ -272,17 +267,20 @@ class MediaVerification:
 
 def _format_id_of(path: Path) -> str | None:
     """``VID.f137.mp4`` -> ``137``. 포맷 표시가 없으면 ``None``."""
-    stem = path.stem
+    stem = Path(path.name.removesuffix(".part")).stem
     if "." not in stem:
         return None
     tail = stem.rsplit(".", 1)[1]
     return tail[1:] if tail.startswith("f") and len(tail) > 1 else None
 
 
-def find_intermediates(work_dir: Path, video_id: str) -> list[Path]:
+def find_intermediates(
+    work_dir: Path, video_id: str, *, preserve_parts: bool = False
+) -> list[Path]:
     """work 디렉터리에서 ``{video_id}.f{format}.{ext}`` 꼴 중간 파일을 모은다.
 
     ``.part`` 로 끝나는 파일은 확장자를 되돌려 ffmpeg 가 컨테이너를 알아보게 한다.
+    ``preserve_parts`` 면 차단 후 복구 시 원본을 덮어쓰지 않도록 그대로 읽는다.
     ``-FragNNN`` 같은 조각 임시 파일과 ``.ytdl`` 재개 정보는 뺀다.
 
     ``{name}`` 과 ``{name}.part`` 가 함께 있으면 **큰 쪽**을 쓴다. yt-dlp 관례에서
@@ -299,7 +297,7 @@ def find_intermediates(work_dir: Path, video_id: str) -> list[Path]:
     if not work_dir.is_dir():
         return []
 
-    found: list[Path] = []
+    found: dict[Path, Path] = {}
     for path in sorted(work_dir.iterdir()):
         if not path.is_file():
             continue
@@ -309,28 +307,27 @@ def find_intermediates(work_dir: Path, video_id: str) -> list[Path]:
         if "-Frag" in name:
             continue
 
-        candidate = path
+        restored = path
         if name.endswith(".part"):
             restored = path.with_name(name[: -len(".part")])
             if not _part_wins(path, restored):
                 continue  # 완결된 쪽이 더 크다. 그쪽을 쓴다.
-            try:
-                path.replace(restored)
-            except OSError:
-                continue  # 다른 프로세스가 붙잡고 있다. 건드리지 않고 넘어간다.
-            candidate = restored
+            if not preserve_parts:
+                try:
+                    path = path.replace(restored)
+                except OSError:
+                    continue  # 다른 프로세스가 붙잡고 있다. 건드리지 않고 넘어간다.
 
-        suffix = candidate.suffix.lower()
+        suffix = restored.suffix.lower()
         if suffix in _IGNORED_SUFFIXES or suffix not in _MEDIA_SUFFIXES:
             continue
         try:
-            if candidate.stat().st_size == 0:
+            if path.stat().st_size == 0:
                 continue
         except OSError:
             continue
-        if candidate not in found:
-            found.append(candidate)
-    return found
+        found[restored] = path
+    return list(found.values())
 
 
 def _part_wins(part: Path, restored: Path) -> bool:
@@ -694,9 +691,9 @@ def _scan_video_packets(
         popen_extra: dict = {}
         if os.name == "nt":
             popen_extra["creationflags"] = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-        with subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **popen_extra
-        ) as proc:
+        with launch_media(argv, lambda cmd: subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **popen_extra
+        )) as proc:
             assert proc.stdout is not None
             if timeout is not None:
 
@@ -788,7 +785,7 @@ def verify_media(
             timed_out=True,
             issues=(f"ffprobe 가 {timeout:.0f}초 안에 끝나지 않아 끊었다",),
         )
-    except (ToolFailure, OSError, subprocess.SubprocessError) as exc:
+    except (MediaToolBlockedError, ToolFailure, OSError, subprocess.SubprocessError) as exc:
         return MediaVerification(
             path=path, playable=False, complete=False, issues=(f"ffprobe 실패: {exc}",)
         )
@@ -811,6 +808,8 @@ def verify_media(
 
     try:
         demux_errors = tuple(check_demux(path, toolchain, timeout=timeout))
+    except MediaToolBlockedError as exc:
+        return MediaVerification(path=path, playable=False, complete=False, issues=(str(exc),))
     except subprocess.TimeoutExpired:
         timed_out = True
         demux_errors = (f"데먹싱 검사가 {timeout:.0f}초 안에 끝나지 않아 끊었다",)
@@ -846,6 +845,8 @@ def verify_media(
     if deep and video is not None:
         try:
             scan = _scan_video_packets(path, toolchain, timeout=timeout)
+        except MediaToolBlockedError as exc:
+            return MediaVerification(path=path, playable=False, complete=False, issues=(str(exc),))
         except ToolTimeout as exc:
             scan, timed_out = None, True
             issues.append(str(exc))
